@@ -468,6 +468,262 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert snapshot.rate_limits == rate_limits
   end
 
+  test "orchestrator snapshot keeps multiple simultaneous active runs distinct" do
+    orchestrator_name = Module.concat(__MODULE__, :ConcurrentSnapshotOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    initial_state = :sys.get_state(pid)
+    started_at = DateTime.utc_now()
+
+    issues = [
+      %Issue{
+        id: "issue-concurrent-1",
+        identifier: "MT-301",
+        title: "Concurrent snapshot 1",
+        description: "First active run",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-301"
+      },
+      %Issue{
+        id: "issue-concurrent-2",
+        identifier: "MT-302",
+        title: "Concurrent snapshot 2",
+        description: "Second active run",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-302"
+      },
+      %Issue{
+        id: "issue-concurrent-3",
+        identifier: "MT-303",
+        title: "Concurrent snapshot 3",
+        description: "Third active run",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-303"
+      }
+    ]
+
+    running =
+      issues
+      |> Enum.with_index(1)
+      |> Map.new(fn {%Issue{} = issue, index} ->
+        session_id = "thread-concurrent-#{index}"
+        timestamp = DateTime.add(started_at, index, :second)
+
+        {issue.id,
+         %{
+           pid: self(),
+           ref: make_ref(),
+           identifier: issue.identifier,
+           issue: issue,
+           worker_host: if(rem(index, 2) == 0, do: "worker-#{index}", else: nil),
+           workspace_path: "/tmp/#{issue.identifier}",
+           session_id: session_id,
+           codex_app_server_pid: Integer.to_string(4_200 + index),
+           turn_count: 1,
+           last_codex_timestamp: timestamp,
+           last_codex_event: :notification,
+           last_codex_message: %{
+             event: :notification,
+             message: %{"method" => "turn/completed", "params" => %{"index" => index}},
+             timestamp: timestamp
+           },
+           codex_input_tokens: index * 10,
+           codex_output_tokens: index * 5,
+           codex_total_tokens: index * 15,
+           started_at: DateTime.add(started_at, -index, :second)
+         }}
+      end)
+
+    :sys.replace_state(pid, fn _ ->
+      initial_state
+      |> Map.put(:running, running)
+      |> Map.put(:claimed, MapSet.new(Enum.map(issues, & &1.id)))
+    end)
+
+    snapshot = GenServer.call(pid, :snapshot)
+    assert length(snapshot.running) == 3
+
+    snapshot_by_issue_id =
+      Map.new(snapshot.running, fn entry ->
+        {entry.issue_id, entry}
+      end)
+
+    Enum.each(Enum.with_index(issues, 1), fn {%Issue{} = issue, index} ->
+      entry = Map.fetch!(snapshot_by_issue_id, issue.id)
+
+      assert entry.identifier == issue.identifier
+      assert entry.state == "In Progress"
+      assert entry.session_id == "thread-concurrent-#{index}"
+      assert entry.codex_app_server_pid == Integer.to_string(4_200 + index)
+      assert entry.codex_total_tokens == index * 15
+      assert entry.turn_count == 1
+      assert entry.workspace_path == "/tmp/#{issue.identifier}"
+      assert entry.last_codex_message.message["params"]["index"] == index
+      assert is_integer(entry.runtime_seconds)
+    end)
+  end
+
+  test "concurrent refresh isolates terminal and missing runs while refreshing the surviving issue" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-concurrent-refresh-#{System.unique_integer([:positive])}"
+      )
+
+    previous_memory_issues = Application.get_env(:symphony_elixir, :memory_tracker_issues)
+    active_issue_id = "issue-active"
+    terminal_issue_id = "issue-terminal"
+    missing_issue_id = "issue-missing"
+    active_identifier = "MT-401"
+    terminal_identifier = "MT-402"
+    missing_identifier = "MT-403"
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        workspace_root: test_root,
+        tracker_active_states: ["Todo", "In Progress", "In Review"],
+        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"],
+        poll_interval_ms: 30_000
+      )
+
+      Application.put_env(:symphony_elixir, :memory_tracker_issues, [
+        %Issue{
+          id: active_issue_id,
+          identifier: active_identifier,
+          state: "In Review",
+          title: "Active issue refresh",
+          description: "Should remain running",
+          labels: []
+        },
+        %Issue{
+          id: terminal_issue_id,
+          identifier: terminal_identifier,
+          state: "Done",
+          title: "Terminal issue refresh",
+          description: "Should be cleaned up",
+          labels: []
+        }
+      ])
+
+      orchestrator_name = Module.concat(__MODULE__, :ConcurrentRefreshOrchestrator)
+      {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+      on_exit(fn ->
+        restore_app_env(:memory_tracker_issues, previous_memory_issues)
+
+        if Process.alive?(pid) do
+          Process.exit(pid, :normal)
+        end
+      end)
+
+      Process.sleep(50)
+
+      Enum.each([active_identifier, terminal_identifier, missing_identifier], fn identifier ->
+        File.mkdir_p!(Path.join(test_root, identifier))
+      end)
+
+      active_agent = spawn_waiting_agent()
+      terminal_agent = spawn_waiting_agent()
+      missing_agent = spawn_waiting_agent()
+      initial_state = :sys.get_state(pid)
+      started_at = DateTime.utc_now()
+
+      :sys.replace_state(pid, fn _ ->
+        initial_state
+        |> Map.put(:running, %{
+          active_issue_id => %{
+            pid: active_agent,
+            ref: nil,
+            identifier: active_identifier,
+            issue: %Issue{id: active_issue_id, identifier: active_identifier, state: "Todo"},
+            session_id: nil,
+            turn_count: 0,
+            last_codex_message: nil,
+            last_codex_timestamp: nil,
+            last_codex_event: nil,
+            codex_app_server_pid: nil,
+            codex_input_tokens: 0,
+            codex_output_tokens: 0,
+            codex_total_tokens: 0,
+            started_at: started_at
+          },
+          terminal_issue_id => %{
+            pid: terminal_agent,
+            ref: nil,
+            identifier: terminal_identifier,
+            issue: %Issue{id: terminal_issue_id, identifier: terminal_identifier, state: "In Progress"},
+            session_id: nil,
+            turn_count: 0,
+            last_codex_message: nil,
+            last_codex_timestamp: nil,
+            last_codex_event: nil,
+            codex_app_server_pid: nil,
+            codex_input_tokens: 0,
+            codex_output_tokens: 0,
+            codex_total_tokens: 0,
+            started_at: started_at
+          },
+          missing_issue_id => %{
+            pid: missing_agent,
+            ref: nil,
+            identifier: missing_identifier,
+            issue: %Issue{id: missing_issue_id, identifier: missing_identifier, state: "In Progress"},
+            session_id: nil,
+            turn_count: 0,
+            last_codex_message: nil,
+            last_codex_timestamp: nil,
+            last_codex_event: nil,
+            codex_app_server_pid: nil,
+            codex_input_tokens: 0,
+            codex_output_tokens: 0,
+            codex_total_tokens: 0,
+            started_at: started_at
+          }
+        })
+        |> Map.put(:claimed, MapSet.new([active_issue_id, terminal_issue_id, missing_issue_id]))
+        |> Map.put(:retry_attempts, %{})
+      end)
+
+      send(pid, :tick)
+
+      snapshot =
+        wait_for_snapshot(
+          pid,
+          fn
+            %{running: [%{issue_id: ^active_issue_id, state: "In Review"}], retrying: []} -> true
+            _ -> false
+          end,
+          1_000
+        )
+
+      assert [%{issue_id: ^active_issue_id, state: "In Review"}] = snapshot.running
+
+      state = :sys.get_state(pid)
+      assert state.running[active_issue_id].issue.state == "In Review"
+      assert MapSet.member?(state.claimed, active_issue_id)
+      refute Map.has_key?(state.running, terminal_issue_id)
+      refute Map.has_key?(state.running, missing_issue_id)
+      refute MapSet.member?(state.claimed, terminal_issue_id)
+      refute MapSet.member?(state.claimed, missing_issue_id)
+      assert Process.alive?(active_agent)
+      refute Process.alive?(terminal_agent)
+      refute Process.alive?(missing_agent)
+      assert File.exists?(Path.join(test_root, active_identifier))
+      refute File.exists?(Path.join(test_root, terminal_identifier))
+      assert File.exists?(Path.join(test_root, missing_identifier))
+    after
+      restore_app_env(:memory_tracker_issues, previous_memory_issues)
+      File.rm_rf(test_root)
+    end
+  end
+
   test "orchestrator token accounting prefers total_token_usage over last_token_usage in token_count payloads" do
     issue_id = "issue-token-precedence"
 
@@ -1551,6 +1807,17 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert rendered =~ "app_status=offline"
     refute rendered =~ "Timestamp:"
   end
+
+  defp spawn_waiting_agent do
+    spawn(fn ->
+      receive do
+        :stop -> :ok
+      end
+    end)
+  end
+
+  defp restore_app_env(key, nil), do: Application.delete_env(:symphony_elixir, key)
+  defp restore_app_env(key, value), do: Application.put_env(:symphony_elixir, key, value)
 
   defp wait_for_snapshot(pid, predicate, timeout_ms \\ 200) when is_function(predicate, 1) do
     deadline_ms = System.monotonic_time(:millisecond) + timeout_ms

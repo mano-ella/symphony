@@ -130,6 +130,11 @@ defmodule SymphonyElixir.LiveE2ETest do
     run_live_issue_flow!(:ssh)
   end
 
+  @tag skip: @live_e2e_skip_reason
+  test "orchestrator completes three live issues concurrently with a local worker" do
+    run_live_concurrent_issue_flow!(3)
+  end
+
   defp fetch_team!(team_key) do
     @team_query
     |> graphql_data!(%{key: team_key})
@@ -144,7 +149,9 @@ defmodule SymphonyElixir.LiveE2ETest do
   end
 
   defp active_state!(%{"states" => %{"nodes" => states}}) when is_list(states) do
-    Enum.find(states, &(&1["type"] == "started")) ||
+    Enum.find(states, &(normalize_state_name(&1["name"]) == "in progress")) ||
+      Enum.find(states, &(normalize_state_name(&1["name"]) == "todo")) ||
+      Enum.find(states, &(&1["type"] == "started")) ||
       Enum.find(states, &(&1["type"] == "unstarted")) ||
       Enum.find(states, &(&1["type"] not in ["completed", "canceled"])) ||
       flunk("expected team to expose at least one non-terminal workflow state")
@@ -246,6 +253,14 @@ defmodule SymphonyElixir.LiveE2ETest do
   end
 
   defp issue_has_comment?(_issue, _expected_body), do: false
+
+  defp normalize_state_name(state_name) when is_binary(state_name) do
+    state_name
+    |> String.trim()
+    |> String.downcase()
+  end
+
+  defp normalize_state_name(_state_name), do: ""
 
   defp update_entity(mutation, variables, mutation_name, entity_name) do
     case Client.graphql(mutation, variables) do
@@ -508,6 +523,110 @@ defmodule SymphonyElixir.LiveE2ETest do
       issue_snapshot = fetch_issue_details!(issue.id)
       assert issue_completed?(issue_snapshot)
       assert issue_has_comment?(issue_snapshot, expected_comment(issue.identifier, project["slugId"]))
+
+      assert :ok = complete_project(project["id"], completed_project_status["id"])
+    after
+      restart_orchestrator_if_needed()
+      cleanup_live_worker_setup(worker_setup)
+      Workflow.set_workflow_file_path(original_workflow_path)
+      File.rm_rf(test_root)
+    end
+  end
+
+  defp run_live_concurrent_issue_flow!(issue_count) when is_integer(issue_count) and issue_count >= 3 do
+    run_id = "symphony-live-e2e-concurrent-#{System.unique_integer([:positive])}"
+    test_root = Path.join(System.tmp_dir!(), run_id)
+    workflow_root = Path.join(test_root, "workflow")
+    workflow_file = Path.join(workflow_root, "WORKFLOW.md")
+    worker_setup = live_worker_setup!(:local, run_id, test_root)
+    team_key = System.get_env("SYMPHONY_LIVE_LINEAR_TEAM_KEY") || @default_team_key
+    original_workflow_path = Workflow.workflow_file_path()
+    orchestrator_pid = Process.whereis(SymphonyElixir.Orchestrator)
+
+    File.mkdir_p!(workflow_root)
+
+    try do
+      if is_pid(orchestrator_pid) do
+        assert :ok = Supervisor.terminate_child(SymphonyElixir.Supervisor, SymphonyElixir.Orchestrator)
+      end
+
+      Workflow.set_workflow_file_path(workflow_file)
+
+      write_workflow_file!(workflow_file,
+        tracker_api_token: "$LINEAR_API_KEY",
+        tracker_project_slug: "bootstrap",
+        workspace_root: worker_setup.workspace_root,
+        worker_ssh_hosts: worker_setup.ssh_worker_hosts,
+        codex_command: worker_setup.codex_command,
+        codex_approval_policy: "never",
+        observability_enabled: false
+      )
+
+      team = fetch_team!(team_key)
+      active_state = active_state!(team)
+      completed_project_status = completed_project_status!()
+      terminal_states = terminal_state_names(team)
+
+      project =
+        create_project!(
+          team["id"],
+          "Symphony Live E2E concurrent #{System.unique_integer([:positive])}"
+        )
+
+      issues =
+        Enum.map(1..issue_count, fn index ->
+          create_issue!(
+            team["id"],
+            project["id"],
+            active_state["id"],
+            "Symphony live concurrent issue #{index} for #{project["name"]}"
+          )
+        end)
+
+      write_workflow_file!(workflow_file,
+        tracker_api_token: "$LINEAR_API_KEY",
+        tracker_project_slug: project["slugId"],
+        tracker_active_states: active_state_names(team),
+        tracker_terminal_states: terminal_states,
+        workspace_root: worker_setup.workspace_root,
+        worker_ssh_hosts: worker_setup.ssh_worker_hosts,
+        codex_command: worker_setup.codex_command,
+        codex_approval_policy: "never",
+        poll_interval_ms: 250,
+        max_concurrent_agents: issue_count,
+        codex_turn_timeout_ms: 600_000,
+        codex_stall_timeout_ms: 600_000,
+        hook_before_run: "sleep 2",
+        observability_enabled: false,
+        prompt: live_prompt(project["slugId"])
+      )
+
+      assert {:ok, _pid} = Supervisor.restart_child(SymphonyElixir.Supervisor, SymphonyElixir.Orchestrator)
+      assert %{queued: true, operations: ["poll", "reconcile"]} = Orchestrator.request_refresh()
+
+      expected_issue_ids = MapSet.new(Enum.map(issues, & &1.id))
+
+      snapshot =
+        wait_for_orchestrator_snapshot!(fn
+          %{running: running} ->
+            running_issue_ids = MapSet.new(Enum.map(running, & &1.issue_id))
+
+            MapSet.equal?(running_issue_ids, expected_issue_ids) and
+              Enum.all?(running, &is_binary(&1.workspace_path))
+
+          _ ->
+            false
+        end)
+
+      assert length(snapshot.running) == issue_count
+
+      issue_details = wait_for_live_issue_outcomes!(issues, project["slugId"])
+
+      Enum.each(issues, fn issue ->
+        details = Map.fetch!(issue_details, issue.id)
+        assert issue_completed?(details)
+        assert issue_has_comment?(details, expected_comment(issue.identifier, project["slugId"]))
+      end)
 
       assert :ok = complete_project(project["id"], completed_project_status["id"])
     after
@@ -797,6 +916,62 @@ defmodule SymphonyElixir.LiveE2ETest do
       wait_for_ssh_host!(worker_host, deadline_ms)
     else
       flunk("timed out waiting for SSH worker #{worker_host} to accept connections")
+    end
+  end
+
+  defp wait_for_orchestrator_snapshot!(predicate, timeout_ms \\ 60_000)
+       when is_function(predicate, 1) and is_integer(timeout_ms) and timeout_ms > 0 do
+    deadline_ms = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_orchestrator_snapshot(predicate, deadline_ms)
+  end
+
+  defp do_wait_for_orchestrator_snapshot(predicate, deadline_ms) do
+    case Orchestrator.snapshot() do
+      %{} = snapshot ->
+        if predicate.(snapshot) do
+          snapshot
+        else
+          retry_or_flunk_snapshot(predicate, deadline_ms, snapshot)
+        end
+
+      other ->
+        retry_or_flunk_snapshot(predicate, deadline_ms, other)
+    end
+  end
+
+  defp retry_or_flunk_snapshot(predicate, deadline_ms, last_snapshot) do
+    if System.monotonic_time(:millisecond) < deadline_ms do
+      Process.sleep(250)
+      do_wait_for_orchestrator_snapshot(predicate, deadline_ms)
+    else
+      flunk("timed out waiting for orchestrator snapshot: #{inspect(last_snapshot)}")
+    end
+  end
+
+  defp wait_for_live_issue_outcomes!(issues, project_slug, timeout_ms \\ 180_000)
+       when is_list(issues) and is_binary(project_slug) do
+    deadline_ms = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_live_issue_outcomes(issues, project_slug, deadline_ms)
+  end
+
+  defp do_wait_for_live_issue_outcomes(issues, project_slug, deadline_ms) do
+    issue_details =
+      Map.new(issues, fn %Issue{} = issue ->
+        {issue.id, fetch_issue_details!(issue.id)}
+      end)
+
+    if Enum.all?(issues, fn %Issue{} = issue ->
+         details = Map.fetch!(issue_details, issue.id)
+         issue_completed?(details) and issue_has_comment?(details, expected_comment(issue.identifier, project_slug))
+       end) do
+      issue_details
+    else
+      if System.monotonic_time(:millisecond) < deadline_ms do
+        Process.sleep(500)
+        do_wait_for_live_issue_outcomes(issues, project_slug, deadline_ms)
+      else
+        flunk("timed out waiting for live issues to complete: #{inspect(issue_details)}")
+      end
     end
   end
 end
