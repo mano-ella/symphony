@@ -960,10 +960,7 @@ defmodule SymphonyElixir.LiveE2ETest do
         {issue.id, fetch_issue_details!(issue.id)}
       end)
 
-    if Enum.all?(issues, fn %Issue{} = issue ->
-         details = Map.fetch!(issue_details, issue.id)
-         issue_completed?(details) and issue_has_comment?(details, expected_comment(issue.identifier, project_slug))
-       end) do
+    if Enum.all?(issues, &live_issue_outcome_satisfied?(&1, issue_details, project_slug)) do
       issue_details
     else
       if System.monotonic_time(:millisecond) < deadline_ms do
@@ -973,5 +970,10 @@ defmodule SymphonyElixir.LiveE2ETest do
         flunk("timed out waiting for live issues to complete: #{inspect(issue_details)}")
       end
     end
+  end
+
+  defp live_issue_outcome_satisfied?(issue, issue_details, project_slug) do
+    details = Map.fetch!(issue_details, issue.id)
+    issue_completed?(details) and issue_has_comment?(details, expected_comment(issue.identifier, project_slug))
   end
 end
